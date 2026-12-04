@@ -43,7 +43,7 @@ pub struct Cli {
 pub enum Command {
     /// Make an OpenCore boot image, and write OVMF beside it
     #[command(after_help = OPENCORE_HELP)]
-    Opencore(OpencoreArgs),
+    Opencore(Box<OpencoreArgs>),
     /// Make an online installer: Apple's recovery image, which installs the newest release of
     /// its macOS (10.13 to 26) over the network
     #[command(after_help = ONLINE_HELP)]
@@ -112,6 +112,9 @@ pub struct OpencoreArgs {
     /// Repeat it for more: they load in the order given
     #[arg(long = "add-kext", value_name = "PATH[,MIN[,MAX]]", value_parser = added::parse)]
     pub add_kext: Vec<added::Spec>,
+    /// Carry the saved OpenCore preboot input settings and EFI drivers from DIR
+    #[arg(long, value_name = "DIR")]
+    pub preboot_input: Option<PathBuf>,
     /// Accepted and ignored: --no-apv-arm64-port and --no-video, whose kexts images no longer
     /// carry
     #[arg(
@@ -359,6 +362,7 @@ pub fn opencore_options(a: &OpencoreArgs) -> Result<opencore::Options> {
             show_picker: a.show_picker,
         },
         add_kexts: a.add_kext.clone(),
+        preboot_input: a.preboot_input.clone(),
         ovmf_dir,
     })
 }

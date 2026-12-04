@@ -70,7 +70,12 @@ pub struct Options {
 }
 
 /// The config.plist for `o`, from the release's `sample`, loading the kexts `added` (added.rs).
-pub fn make(sample: &[u8], o: &Options, added: &[added::Kext]) -> Result<Vec<u8>> {
+pub fn make(
+    sample: &[u8],
+    o: &Options,
+    added: &[added::Kext],
+    preboot: Option<&added::PrebootInput>,
+) -> Result<Vec<u8>> {
     let mut root: Value = plist::from_bytes(sample).context("read Sample.plist")?;
     let c = root
         .as_dictionary_mut()
@@ -267,6 +272,10 @@ pub fn make(sample: &[u8], o: &Options, added: &[added::Kext]) -> Result<Vec<u8>
         e.insert("Enabled".into(), true.into());
         e.insert("LoadEarly".into(), false.into());
         entries.push(Value::Dictionary(e));
+    }
+    if let Some(preboot) = preboot {
+        set(c, &["UEFI"], "Input", preboot.input.clone().into())?;
+        entries.extend(preboot.drivers.iter().cloned().map(Value::Dictionary));
     }
     set(c, &["UEFI"], "Drivers", Value::Array(entries))?;
     set(c, &["UEFI"], "ReservedMemory", Value::Array(vec![]))?;

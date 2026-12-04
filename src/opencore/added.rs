@@ -3,8 +3,65 @@
 //! whole into `EFI/OC/Kexts` (dotfiles left out), and loaded by a Kernel > Add entry made from its
 //! Info.plist and the Darwin versions it was given (config.rs).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use plist::{Dictionary, Value};
 use std::path::{Path, PathBuf};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PrebootManifest {
+    input: Dictionary,
+    drivers: Vec<Dictionary>,
+}
+
+/// Saved UEFI input settings and the original preboot drivers, in load order.
+pub struct PrebootInput {
+    pub input: Dictionary,
+    pub drivers: Vec<Dictionary>,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+impl PrebootInput {
+    pub fn read(dir: &Path) -> Result<Self> {
+        let manifest = dir.join("input.plist");
+        let PrebootManifest { input, drivers } = plist::from_bytes(&read_regular_file(&manifest)?)
+            .with_context(|| format!("read {}", manifest.display()))?;
+        let mut files = Vec::with_capacity(drivers.len());
+        let mut seen = Vec::<&str>::new();
+        for entry in &drivers {
+            let path = entry
+                .get("Path")
+                .and_then(Value::as_string)
+                .context("a preboot driver has no Path string")?;
+            let name = ["ReimsTablet.efi", "OpenUsbKbDxe.efi"]
+                .into_iter()
+                .find(|name| path.eq_ignore_ascii_case(name))
+                .with_context(|| format!("unsupported preboot driver {path:?}"))?;
+            ensure!(!seen.contains(&name), "duplicate preboot driver {path:?}");
+            seen.push(name);
+            // Path is one of the supported basenames above. Keep the spelling in the plist.
+            let bytes = read_regular_file(&dir.join(path))?;
+            files.push((format!("EFI/OC/Drivers/{path}"), bytes));
+        }
+        Ok(Self {
+            input,
+            drivers,
+            files,
+        })
+    }
+}
+
+fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
+    let context = || format!("read {}", path.display());
+    ensure!(
+        std::fs::symlink_metadata(path)
+            .with_context(context)?
+            .is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    std::fs::read(path).with_context(context)
+}
 
 /// A `--add-kext` value, `PATH[,MIN[,MAX]]`: a bundle, and the Darwin versions it loads on, each
 /// bound empty for none.
@@ -297,6 +354,82 @@ pub(crate) mod tests {
     impl Drop for Bundle {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn preboot_manifest(paths: &[&str]) -> Vec<u8> {
+        let mut input = Dictionary::new();
+        input.insert("KeySupport".into(), false.into());
+        input.insert("PointerSupport".into(), true.into());
+        let drivers = paths
+            .iter()
+            .map(|&path| {
+                let mut row = Dictionary::new();
+                row.insert("Path".into(), path.into());
+                row.insert("LoadEarly".into(), true.into());
+                row.insert("Enabled".into(), true.into());
+                Value::Dictionary(row)
+            })
+            .collect();
+        let mut manifest = Dictionary::new();
+        manifest.insert("Input".into(), input.into());
+        manifest.insert("Drivers".into(), Value::Array(drivers));
+        let mut bytes = Vec::new();
+        Value::Dictionary(manifest)
+            .to_writer_xml(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn preboot_input_preserves_driver_order_casing_and_bytes() {
+        let paths = ["OpenUsbKbDxe.efi", "reimstablet.EFI"];
+        let manifest = preboot_manifest(&paths);
+        let dir = Bundle::new(
+            "preboot",
+            &[
+                ("input.plist", &manifest),
+                (paths[0], b"keyboard"),
+                (paths[1], b"tablet"),
+            ],
+        );
+        let preboot = PrebootInput::read(&dir.path).unwrap();
+        assert_eq!(preboot.input["KeySupport"], Value::Boolean(false));
+        assert_eq!(preboot.input["PointerSupport"], Value::Boolean(true));
+        for (entry, path) in preboot.drivers.iter().zip(paths) {
+            assert_eq!(entry["Path"], Value::String(path.into()));
+            assert_eq!(entry["LoadEarly"], Value::Boolean(true));
+        }
+        assert_eq!(
+            preboot.files,
+            [
+                (
+                    "EFI/OC/Drivers/OpenUsbKbDxe.efi".into(),
+                    b"keyboard".to_vec()
+                ),
+                ("EFI/OC/Drivers/reimstablet.EFI".into(), b"tablet".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn preboot_input_refuses_duplicates_and_missing_or_unrecognized_files() {
+        for (paths, expected) in [
+            (&["../ReimsTablet.efi"][..], "unsupported preboot driver"),
+            (&["Anything.efi"][..], "unsupported preboot driver"),
+            (
+                &["ReimsTablet.efi", "reimstablet.EFI"][..],
+                "duplicate preboot driver",
+            ),
+            (&["OpenUsbKbDxe.efi"][..], "OpenUsbKbDxe.efi"),
+        ] {
+            let manifest = preboot_manifest(paths);
+            let dir = Bundle::new(
+                "preboot",
+                &[("input.plist", &manifest), ("ReimsTablet.efi", b"tablet")],
+            );
+            let error = PrebootInput::read(&dir.path).err().unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

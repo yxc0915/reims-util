@@ -52,6 +52,8 @@ pub struct Options {
     pub config: config::Options,
     /// Kexts to load, in this order.
     pub add_kexts: Vec<added::Spec>,
+    /// Directory containing the original VM's preboot input settings and drivers.
+    pub preboot_input: Option<PathBuf>,
     /// Where OVMF's files go, or None to write none.
     pub ovmf_dir: Option<PathBuf>,
 }
@@ -75,12 +77,20 @@ pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
         .map(added::read)
         .collect::<Result<Vec<_>>>()?;
     added::check(&added)?;
+    let preboot = o
+        .preboot_input
+        .as_deref()
+        .map(added::PrebootInput::read)
+        .transpose()?;
     let zip_path = cache::fetch(&RELEASE, r)?;
     progress::check(r)?;
     let resources_path = cache::fetch(&RESOURCES, r)?;
     progress::check(r)?;
     r.step(&format!("Building the OpenCore {VERSION} image"));
-    let mut files = files(&zip_path, &o.config, &added)?;
+    let mut files = files(&zip_path, &o.config, &added, preboot.as_ref())?;
+    if let Some(preboot) = preboot {
+        files.extend(preboot.files);
+    }
     files.extend(resources(&resources_path, o.config.graphical_picker)?);
     let mut kext_names = Vec::new();
     for k in added {
@@ -125,6 +135,7 @@ fn files(
     zip_path: &Path,
     c: &config::Options,
     added: &[added::Kext],
+    preboot: Option<&added::PrebootInput>,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let f =
         std::fs::File::open(zip_path).with_context(|| format!("open {}", zip_path.display()))?;
@@ -157,7 +168,7 @@ fn files(
     let sample = read("Docs/Sample.plist")?;
     files.push((
         "EFI/OC/config.plist".into(),
-        config::make(&sample, c, added)?,
+        config::make(&sample, c, added, preboot)?,
     ));
     files.push((
         format!("EFI/OC/ACPI/{}", acpi::FILE_NAME),
